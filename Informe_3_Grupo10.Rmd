@@ -1,0 +1,519 @@
+---
+title: "INFORME 3: Inferencia Estadística"
+subtitle: "Análisis de Rendimiento de un Clúster de Bases de Datos Distribuido"
+author: "Alvaro Acosta Pacheco, Joaquín Rene Alcantara Rios, Besay Brito García, Yuri Monteiro González, Alfonso Reyes Núñez Fernández"
+date: "`r Sys.Date()`"
+output:
+  bookdown::html_document2:
+    toc: true
+    toc_depth: 4
+    toc_float:
+      collapsed: true
+      smooth_scroll: true
+    number_sections: false
+    fig_caption: true
+    theme: flatly
+    highlight: tango
+    code_folding: show
+    lang: es
+editor_options:
+  markdown:
+    wrap: 72
+---
+
+```{=html}
+<style>
+/* Legibilidad general del cuerpo y contenedores */
+body, .main-container, p, li {
+  color: #222222 !important;
+  line-height: 1.65;
+}
+
+/* Captions de figuras (ggplot y R base) */
+.figure .caption, 
+figcaption, 
+p.caption {
+  font-weight: bold !important;
+  font-size: 1.15em !important;
+  color: #2c2c2c !important;
+  text-align: center !important;
+  margin-top: 0.5rem;
+}
+
+/* Captions de tablas */
+caption {
+  font-weight: bold !important;
+  font-size: 1.15em !important;
+  color: #2c2c2c !important;
+  text-align: center !important;
+}
+
+/* Tablas con desplazamiento horizontal seguro y alto contraste */
+table, table.table, .main-container table {
+  border-collapse: collapse !important;
+  width: auto !important;
+  max-width: 100% !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
+  margin-bottom: 1.2rem !important;
+  font-size: 0.9em !important;
+  border: 1px solid #cccccc !important;
+}
+
+table th, table td,
+.main-container table th, .main-container table td {
+  border: 1px solid #cccccc !important;
+  text-align: center !important;
+  padding: 8px 10px !important;
+}
+
+tbody tr:nth-child(odd) {
+  background-color: #ffffff !important;
+  color: #222222 !important;
+}
+
+tbody tr:nth-child(even) {
+  background-color: #F3EBF8 !important;
+  color: #222222 !important;
+}
+
+th {
+  background-color: #5C068C !important;
+  color: #ffffff !important;
+}
+
+/* Evitar desbordamientos en bloques de código y fórmulas largas */
+pre, code {
+  color: #1f1f1f;
+  white-space: pre-wrap;
+  word-wrap: break-word;
+}
+
+.MathJax_Display {
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+</style>
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+**Este informe ha sido realizado en un fichero `.Rmd`. Todos los cálculos, gráficos y tablas han sido generados directamente en R.**
+
+# 1. Introducción
+
+## Contexto
+
+Con el objetivo de diagnosticar el comportamiento de un **clúster de bases de datos distribuido**, se ha llevado a cabo una auditoría sobre un registro histórico de **1000 transacciones** ejecutadas bajo diversas condiciones de estrés operativo: desde consultas analíticas habituales en períodos de baja demanda hasta picos de concurrencia extrema provocados por cargas masivas en lote (*Batch*) o tráfico transaccional intensivo (*OLTP*).
+
+Como parte de un plan de optimización del sistema, se desplegó un conjunto de mejoras técnicas orientadas a maximizar la eficiencia del motor, incluyendo la **reestructuración de índices**, la **reescritura de sentencias clave** y el **ajuste del *buffer* de memoria caché**. Para medir de manera rigurosa la efectividad de estas intervenciones, se registraron y compararon las latencias y métricas clave del sistema antes y después del proceso de *tuning*.
+
+En este contexto, el presente informe aborda dos tareas de **inferencia estadística**:
+
+1. **Ejercicio 1:** Contrastar si el porcentaje de lecturas resueltas directamente en la memoria RAM (`Cache_Hit`) es el mismo para transacciones realizadas bajo carga de trabajo (`Workload_Level`) alta y crítica. En caso contrario, identificar el nivel de carga con mayor porcentaje de resoluciones en caché.
+2. **Ejercicio 2:** Analizar si la aplicación de técnicas avanzadas de *tuning* ha reducido el tiempo de respuesta en las transacciones realizadas bajo carga de trabajo crítica.
+
+## Descripción de los Datos
+
+El fichero **`DB_Optimization_DS3.csv`** contiene los datos correspondientes a las variables recogidas en la monitorización del clúster (1000 transacciones). A continuación se detallan todas las variables incluidas en el conjunto de datos:
+
+| Variable | Tipo | Unidades / Valores | Descripción |
+| :--- | :--- | :--- | :--- |
+| `ID` | Discreta | Código (`TRX-XXXX`) | Identificador único de la transacción o consulta registrada. |
+| `Conn_Sec` | Discreta | `conn/s` | Número de conexiones de clientes o hilos concurrentes activos por segundo. |
+| `RT_Base` | Continua | `ms` | Tiempo de respuesta original previo al proceso de optimización (*tuning*). |
+| `RT_Post` | Continua | `ms` | Tiempo de respuesta tras la aplicación de técnicas avanzadas de *tuning*. |
+| `Cache_Hit` | Continua | `%` | Porcentaje de lecturas resueltas directamente en la memoria RAM o caché. |
+| `Disk_Write` | Continua | `MB/s` | Volumen de transferencia I/O de escritura en almacenamiento secundario. |
+| `Rows_Scanned` | Continua | `k` (miles) | Número de registros escaneados (en miles) para resolver la petición. |
+| `DB_Engine` | Atributo nominal | `PostgreSQL`, `MySQL`, `MongoDB`, `Oracle` | Tecnología o motor de base de datos donde se ejecutó la consulta. |
+| `Query_Type` | Atributo nominal | `Point_Select`, `Range_Scan`, `Complex_Join`, `Batch_Update` | Categorización operacional de la sentencia o comando ejecutado. |
+| `Isolation_Level` | Atributo ordinal | `Read_Uncommitted` < `Read_Committed` < `Repeatable_Read` < `Serializable` | Grado de aislamiento ACID de la transacción frente a concurrencia. |
+| `Workload_Level` | Atributo ordinal | `Low` < `Medium` < `High` < `Critical` | Nivel de carga de trabajo global del clúster en la ejecución. |
+
+---
+
+# 2. Tareas
+
+## Códigos de R
+
+A continuación se definen las funciones auxiliares, la carga de librerías y la extracción de las muestras a partir de `DB_Optimization_DS3.csv` que se emplearán en los bloques de ejecución posteriores.
+
+### Definición de función gráfica auxiliar
+
+```{r funcion-grafica}
+plot_diff_mean_test <- function(test, alpha = 0.05, k_sd = 4,
+                                digits = 3,
+                                col_rej = "darkviolet",
+                                xlab = "Estadístico de contraste",
+                                main = "Contraste de diferencia de medias") {
+  stat <- as.numeric(test$statistic)[1]
+  df   <- if (!is.null(test$parameter) && length(test$parameter) > 0) {
+    as.numeric(test$parameter)[1]
+  } else {
+    NULL
+  }
+  delta0 <- if (!is.null(test$null.value) && length(test$null.value) > 0) {
+    as.numeric(test$null.value)[1]
+  } else {
+    0
+  }
+  if (is.na(delta0)) delta0 <- 0
+  
+  alt <- if (!is.null(test$alternative)) as.character(test$alternative)[1] else "two.sided"
+  al  <- if (!is.null(test$alpha) && length(test$alpha) > 0) {
+    as.numeric(test$alpha)[1]
+  } else {
+    alpha
+  }
+  
+  es_pareado <- !is.null(test$method) && grepl("paired", test$method, ignore.case = TRUE)
+  es_normal  <- is.null(df) || is.na(df)
+  
+  extraer_vars <- function(dn) {
+    if (is.null(dn) || !nzchar(dn)) return(c("1", "2"))
+    partes <- strsplit(dn, "\\s+(and|y)\\s+", perl = TRUE)[[1]]
+    limpiar <- function(s) {
+      s <- trimws(s)
+      if (grepl("\\$", s)) s <- sub(".*\\$", "", s)
+      s <- gsub("[^A-Za-z0-9_.]", "", s)
+      if (!nzchar(s)) NULL else s
+    }
+    v1 <- if (length(partes) >= 1) limpiar(partes[1]) else NULL
+    v2 <- if (length(partes) >= 2) limpiar(partes[2]) else NULL
+    c(if (is.null(v1)) "1" else v1,
+      if (is.null(v2)) "2" else v2)
+  }
+  
+  vars_nm <- extraer_vars(test$data.name)
+  sym1 <- as.name(vars_nm[1])
+  sym2 <- as.name(vars_nm[2])
+  sym_par <- as.name(paste0(vars_nm[1], "-", vars_nm[2]))
+  
+  dens_fn <- if (es_normal) {
+    function(v) dnorm(v)
+  } else {
+    function(v) dt(v, df = df)
+  }
+  
+  dist_expr <- if (es_normal) {
+    quote(N(0, 1))
+  } else {
+    substitute(t[gl], list(gl = round(df, digits)))
+  }
+  
+  h0_expr <- if (es_pareado) {
+    substitute(mu[0, par_nm] == val0,
+               list(par_nm = sym_par, val0 = round(delta0, digits)))
+  } else {
+    substitute(mu[0, a] - mu[0, b] == val0,
+               list(a = sym1, b = sym2, val0 = round(delta0, digits)))
+  }
+  
+  sub_h0 <- as.expression(
+    substitute(H[0]*":"~h0_part ~ "|" ~ dist_part,
+               list(h0_part = h0_expr, dist_part = dist_expr))
+  )
+  
+  crit_dos <- if (es_normal) qnorm(1 - al / 2) else qt(1 - al / 2, df = df)
+  crit_sup <- if (es_normal) qnorm(1 - al)     else qt(1 - al, df = df)
+  crit_inf <- if (es_normal) qnorm(al)         else qt(al, df = df)
+  
+  rechaza <- switch(alt,
+                    "two.sided" = abs(stat) >= crit_dos,
+                    "greater"   = stat >= crit_sup,
+                    "less"      = stat <= crit_inf,
+                    abs(stat) >= crit_dos
+  )
+  col_stat <- if (rechaza) "red3" else "seagreen3"
+  
+  cota_max <- switch(alt,
+                     "two.sided" = crit_dos,
+                     "greater"   = crit_sup,
+                     "less"      = abs(crit_inf),
+                     crit_dos
+  )
+  
+  span <- max(k_sd, abs(stat) * 1.15, cota_max * 1.15)
+  grid <- seq(-span, span, length.out = 500)
+  dens <- dens_fn(grid)
+  
+  op <- par(mar = c(5.6, 4.1, 4.4, 2.1), xpd = NA)
+  on.exit(par(op), add = TRUE)
+  
+  y_max      <- max(dens) * 1.22
+  tick_len   <- y_max * 0.025
+  y_etq_crit <- -y_max * 0.065
+  y_etq_stat <- -y_max * 0.145
+  
+  plot(grid, dens, type = "l", lwd = 2.5, col = "darkviolet",
+       ylim = c(0, y_max), yaxs = "i",
+       xlab = "", ylab = "Densidad",
+       main = main, bty = "l", xaxt = "n")
+  mtext(sub_h0, side = 3, line = 0.4, cex = 0.95)
+  mtext(xlab, side = 1, line = 4.0)
+  
+  sombreado <- adjustcolor(col_rej, alpha.f = 0.25)
+  cex_eje   <- par("cex.axis")
+  x_crit_activos <- numeric(0)
+  etq_crit_activas <- list()
+  
+  if (alt == "two.sided") {
+    sel_izq <- grid <= -crit_dos
+    sel_der <- grid >= crit_dos
+    polygon(c(grid[1], grid[sel_izq], -crit_dos), c(0, dens[sel_izq], 0),
+            col = sombreado, border = NA)
+    polygon(c(crit_dos, grid[sel_der], grid[length(grid)]), c(0, dens[sel_der], 0),
+            col = sombreado, border = NA)
+    
+    x_crit_activos <- c(-crit_dos, crit_dos)
+    etq_crit_activas <- list(
+      if (es_normal) bquote(-z[1 - alpha/2] == .(round(-crit_dos, digits)))
+      else bquote(-t[1 - alpha/2] == .(round(-crit_dos, digits))),
+      if (es_normal) bquote(z[1 - alpha/2] == .(round(crit_dos, digits)))
+      else bquote(t[1 - alpha/2] == .(round(crit_dos, digits)))
+    )
+    
+    x_area_izq <- mean(c(grid[1], -crit_dos))
+    x_area_der <- mean(c(crit_dos, grid[length(grid)]))
+    y_area_izq <- max(c(dens[sel_izq], 0)) + max(dens) * 0.04
+    y_area_der <- max(c(dens[sel_der], 0)) + max(dens) * 0.04
+    text(c(x_area_izq, x_area_der), c(y_area_izq, y_area_der),
+         labels = c(as.expression(bquote(alpha/2 == .(al / 2))),
+                    as.expression(bquote(alpha/2 == .(al / 2)))),
+         col = "black", cex = cex_eje)
+  } else if (alt == "greater") {
+    sel_der <- grid >= crit_sup
+    polygon(c(crit_sup, grid[sel_der], grid[length(grid)]), c(0, dens[sel_der], 0),
+            col = sombreado, border = NA)
+    
+    x_crit_activos <- crit_sup
+    etq_crit_activas <- list(
+      if (es_normal) bquote(z[1 - alpha] == .(round(crit_sup, digits)))
+      else bquote(t[1 - alpha] == .(round(crit_sup, digits)))
+    )
+    
+    x_area_der <- mean(c(crit_sup, grid[length(grid)]))
+    y_area_der <- max(c(dens[sel_der], 0)) + max(dens) * 0.04
+    text(x_area_der, y_area_der,
+         labels = as.expression(bquote(alpha == .(al))),
+         col = "black", cex = cex_eje)
+  } else if (alt == "less") {
+    sel_izq <- grid <= crit_inf
+    polygon(c(grid[1], grid[sel_izq], crit_inf), c(0, dens[sel_izq], 0),
+            col = sombreado, border = NA)
+    
+    x_crit_activos <- crit_inf
+    etq_crit_activas <- list(
+      if (es_normal) bquote(z[alpha] == .(round(crit_inf, digits)))
+      else bquote(t[alpha] == .(round(crit_inf, digits)))
+    )
+    
+    x_area_izq <- mean(c(grid[1], crit_inf))
+    y_area_izq <- max(c(dens[sel_izq], 0)) + max(dens) * 0.04
+    text(x_area_izq, y_area_izq,
+         labels = as.expression(bquote(alpha == .(al))),
+         col = "black", cex = cex_eje)
+  }
+  
+  if (length(x_crit_activos) > 0) {
+    segments(x0 = x_crit_activos, y0 = 0, x1 = x_crit_activos, y1 = dens_fn(x_crit_activos),
+             lwd = 1.5, lty = 2, col = col_rej)
+    segments(x0 = x_crit_activos, y0 = 0, x1 = x_crit_activos, y1 = -tick_len,
+             lwd = 1.4, lty = 1, col = "black")
+    
+    text(x_crit_activos, rep(y_etq_crit, length(x_crit_activos)),
+         labels = sapply(etq_crit_activas, as.expression),
+         col = "black", cex = cex_eje)
+  }
+  
+  segments(x0 = 0, y0 = 0, x1 = 0, y1 = dens_fn(0),
+           lwd = 1.8, lty = 2, col = "black")
+  segments(x0 = 0, y0 = 0, x1 = 0, y1 = -tick_len,
+           lwd = 1.4, lty = 1, col = "black")
+  
+  x_etq_stat <- max(min(stat, 0.90 * span), -0.90 * span)
+  if (min(abs(c(x_crit_activos, x_etq_stat))) > 0.14 * span) {
+    text(0, y_etq_crit, labels = "0", col = "black", cex = cex_eje)
+  }
+  
+  segments(x0 = stat, y0 = 0, x1 = stat, y1 = dens_fn(stat),
+           lwd = 3, col = col_stat)
+  segments(x0 = stat, y0 = 0, x1 = stat, y1 = -tick_len,
+           lwd = 1.8, lty = 1, col = col_stat)
+  
+  et_stat <- if (es_normal) {
+    bquote(z[obs] == .(round(stat, digits)))
+  } else {
+    bquote(t[obs] == .(round(stat, digits)))
+  }
+  y_stat_final <- if (any(abs(x_crit_activos - x_etq_stat) < 0.16 * span)) {
+    y_etq_stat
+  } else {
+    y_etq_crit
+  }
+  text(x_etq_stat, y_stat_final, labels = as.expression(et_stat),
+       col = "black", cex = cex_eje)
+}
+```
+
+### Carga de librerías y preparación de variables
+
+```{r carga-preparacion}
+# Librerías necesarias
+library(readr)
+library(knitr)
+library(DescTools)
+library(LearningStats)
+
+# Carga del registro histórico de transacciones del clúster
+DB_Optimization_DS3 <- read_csv("DB_Optimization_DS3.csv")
+
+# --- Variables Ejercicio 1: Cache_Hit según Workload_Level ---
+cache_high <- DB_Optimization_DS3$Cache_Hit[DB_Optimization_DS3$Workload_Level == "High"]
+cache_critical <- DB_Optimization_DS3$Cache_Hit[DB_Optimization_DS3$Workload_Level == "Critical"]
+
+n_high <- length(cache_high)
+n_crit <- length(cache_critical)
+
+# --- Variables Ejercicio 2: Tiempos de respuesta bajo carga crítica ---
+critical <- DB_Optimization_DS3[DB_Optimization_DS3$Workload_Level == "Critical", ]
+rt_base <- critical$RT_Base
+rt_post <- critical$RT_Post
+diferencias <- rt_base - rt_post
+```
+
+---
+
+### Ejercicio 1: Porcentaje de lecturas en memoria RAM (`Cache_Hit`)
+
+#### 1.1 Resumen descriptivo, normalidad e igualdad de varianzas
+
+```{r ej1-supuestos}
+# Estadísticos descriptivos por nivel de carga
+media_cache_high <- mean(cache_high)
+sd_cache_high    <- sd(cache_high)
+med_cache_high   <- median(cache_high)
+
+media_cache_crit <- mean(cache_critical)
+sd_cache_crit    <- sd(cache_critical)
+med_cache_crit   <- median(cache_critical)
+
+# Contrastes de normalidad (Shapiro-Wilk) e igualdad de varianzas (Test F)
+shapiro_high <- shapiro.test(cache_high)
+shapiro_crit <- shapiro.test(cache_critical)
+var_test_ej1 <- var.test(cache_high, cache_critical, alternative = "two.sided")
+
+shapiro_high
+shapiro_crit
+var_test_ej1
+```
+
+**Interpretación de los resultados:**
+
+* **Comportamiento descriptivo (`cache_high` vs. `cache_critical`):** Se dispone de $n_{\text{High}} = `r n_high`$ transacciones bajo carga alta y $n_{\text{Critical}} = `r n_crit`$ bajo carga crítica. En términos descriptivos, la tasa media de aciertos en caché es mayor en estado crítico ($\bar{x}_{\text{Critical}} = `r round(media_cache_crit, 4)`\%$, mediana $= `r round(med_cache_crit, 4)`\%$) que en estado alto ($\bar{x}_{\text{High}} = `r round(media_cache_high, 4)`\%$, mediana $= `r round(med_cache_high, 4)`\%$), mientras que ambas muestras exhiben una dispersión muy similar ($s_{\text{High}} = `r round(sd_cache_high, 4)`\%$ frente a $s_{\text{Critical}} = `r round(sd_cache_crit, 4)`\%$).
+* **Normalidad (`shapiro_high` y `shapiro_crit`):** Los estadísticos de Shapiro-Wilk ($W_{\text{High}} = `r round(shapiro_high$statistic, 4)`$ y $W_{\text{Critical}} = `r round(shapiro_crit$statistic, 4)`$) arrojan $p\text{-valores}$ de $`r round(shapiro_high$p.value, 4)`$ y $`r round(shapiro_crit$p.value, 4)`$, ambos muy superiores al nivel de significación $\alpha = 0.05$. Por tanto, no rechazamos la hipótesis nula de normalidad en ninguna de las dos muestras y podemos asumir que provienen de poblaciones normales.
+* **Igualdad de varianzas (`var_test_ej1`):** Dado que ambas poblaciones son normales e independientes, aplicamos el test F bilateral ($H_0: \sigma_1^2 = \sigma_2^2$ frente a $H_1: \sigma_1^2 \neq \sigma_2^2$). La razón de varianzas muestrales es $F = `r round(var_test_ej1$statistic, 4)`$ con un $p\text{-valor} = `r round(var_test_ej1$p.value, 4)` > 0.05$, por lo que no se rechaza la homocedasticidad. Esto valida el uso del contraste *t* de Student para dos muestras independientes con varianzas desconocidas e iguales.
+
+#### 1.2 Contraste bilateral de igualdad de medias
+
+```{r ej1-bilateral, fig.align='center', fig.width=8, fig.height=5}
+t <- t.test(cache_high, cache_critical, alternative = "two.sided", var.equal = TRUE)
+t
+
+plot_diff_mean_test(t, xlab = "Estadístico de contraste",
+                    main = "Comparación de Cache_Hit: carga de trabajo alta vs. crítica")
+```
+
+**Interpretación de los resultados:**
+
+* **Decisión estadística:** El estadístico observado es $t = `r round(t$statistic, 4)`$ con $`r t$parameter`$ grados de libertad y un $p\text{-valor} = `r signif(t$p.value, 4)` < 0.05$ (situado claramente dentro de la región crítica sombreada en el gráfico). En consecuencia, **rechazamos la hipótesis nula de igualdad de medias** del porcentaje de lecturas resueltas en memoria RAM (`Cache_Hit`) entre carga alta y crítica.
+* **Magnitud de la diferencia e intervalo de confianza:** La diferencia muestral observada entre medias es $\bar{x}_{\text{High}} - \bar{x}_{\text{Critical}} = `r round(media_cache_high - media_cache_crit, 4)`$ puntos porcentuales, con un intervalo de confianza al $95\%$ de $[`r round(t$conf.int[1], 4)`,\; `r round(t$conf.int[2], 4)`]$. Al ser íntegramente negativo (no incluye el cero), confirma que la diferencia es estadísticamente relevante y apunta a un mayor aprovechamiento de la caché en el escenario crítico.
+
+#### 1.3 Contraste unilateral para identificar el nivel con mayor `Cache_Hit`
+
+```{r ej1-unilateral, fig.align='center', fig.width=8, fig.height=5}
+t1 <- t.test(cache_critical, cache_high, alternative = "greater", var.equal = TRUE)
+t1
+
+plot_diff_mean_test(t1, xlab = "Estadístico de contraste",
+                    main = "Contraste unilateral de Cache_Hit: carga crítica > alta")
+```
+
+**Interpretación de los resultados:**
+
+* **Confirmación direccional:** Al plantear el contraste unilateral a la derecha ($H_0: \mu_{\text{Critical}} \le \mu_{\text{High}}$ frente a $H_1: \mu_{\text{Critical}} > \mu_{\text{High}}$), se obtiene $t = `r round(t1$statistic, 4)`$ con un $p\text{-valor} = `r signif(t1$p.value, 4)` < 0.05$ y una cota inferior de confianza al $95\%$ de $`r round(t1$conf.int[1], 4)`$ puntos porcentuales.
+* **Lectura operativa:** Se rechaza nuevamente $H_0$, confirmando que **bajo carga de trabajo crítica (`Critical`) se resuelve un mayor porcentaje de lecturas directamente en caché** que bajo carga alta (`High`), comportamiento coherente con el acceso repetitivo a páginas de datos calientes (*hot data*) durante picos intensivos de concurrencia.
+
+---
+
+### Ejercicio 2: Impacto del *tuning* en el tiempo de respuesta bajo carga crítica
+
+#### 2.1 Análisis descriptivo de `rt_base`, `rt_post` y `diferencias`
+
+```{r ej2-descriptiva, fig.align='center', fig.width=7, fig.height=5}
+media_base <- mean(rt_base)
+desv_base  <- sd(rt_base)
+med_base   <- median(rt_base)
+
+media_post <- mean(rt_post)
+desv_post  <- sd(rt_post)
+med_post   <- median(rt_post)
+
+media_dif  <- mean(diferencias)
+desv_dif   <- sd(diferencias)
+n_mejora   <- sum(diferencias > 0)
+
+cat("Número de transacciones bajo carga crítica (n):", n_crit, "\n")
+cat("RT_Base (Antes)   -> Media:", round(media_base, 4), "ms | Mediana:", round(med_base, 4), "ms | DE:", round(desv_base, 4), "ms\n")
+cat("RT_Post (Después) -> Media:", round(media_post, 4), "ms | Mediana:", round(med_post, 4), "ms | DE:", round(desv_post, 4), "ms\n\n")
+cat("Diferencias (d = RT_Base - RT_Post) -> Media:", round(media_dif, 4),
+    "ms | DE:", round(desv_dif, 4), "ms | Transacciones mejoradas:", n_mejora, "de", n_crit, "\n")
+
+boxplot(rt_base, rt_post,
+        names = c("RT_Base (Antes)", "RT_Post (Después)"),
+        ylab = "Tiempo de respuesta (ms)",
+        main = "Tiempo de respuesta bajo carga crítica",
+        col = c("salmon", "lightblue"))
+```
+
+**Interpretación de los resultados:**
+
+* **Reducción de latencia media y mediana:** En las $n = `r n_crit`$ transacciones analizadas bajo carga crítica, el tiempo medio de respuesta cae de `media_base` $= `r round(media_base, 4)`\text{ ms}$ a `media_post` $= `r round(media_post, 4)`\text{ ms}$, lo que representa un ahorro medio (`media_dif`) de $`r round(media_dif, 4)`\text{ ms}$ (una mejora relativa del $`r round((media_dif / media_base) * 100, 1)`\%$). De igual modo, la mediana desciende de $`r round(med_base, 4)`\text{ ms}$ a $`r round(med_post, 4)`\text{ ms}$, observándose reducción de latencia en $`r n_mejora`$ de las $`r n_crit`$ transacciones evaluadas.
+* **Reducción de la dispersión y estabilidad:** La desviación típica se reduce prácticamente a la mitad (`desv_base` $= `r round(desv_base, 4)`\text{ ms}$ frente a `desv_post` $= `r round(desv_post, 4)`\text{ ms}$). En el diagrama de cajas se aprecia cómo tras el *tuning* desaparecen los tiempos extremadamente elevados y el rango intercuartílico se estrecha, reflejando una respuesta mucho más homogénea del motor.
+
+#### 2.2 Normalidad de las diferencias y contraste *t* para muestras dependientes
+
+```{r ej2-inferencia}
+# 1. Test de Shapiro-Wilk sobre el vector diferencias (d = RT_Base - RT_Post)
+resultado_shapiro <- shapiro.test(diferencias)
+resultado_shapiro
+
+# 2. Contraste t de Student apareado (H0: mu_d <= 0 vs H1: mu_d > 0)
+resultado_contraste <- t.test(rt_base, rt_post,
+                              alternative = "greater",
+                              paired = TRUE)
+resultado_contraste
+```
+
+**Interpretación de los resultados:**
+
+* **Normalidad de las diferencias (`resultado_shapiro`):** Dado el tamaño muestral reducido ($n = `r n_crit`$), resulta indispensable verificar la normalidad sobre las diferencias pareadas $d_i =$ `RT_Base`$_i -$ `RT_Post`$_i$. El test de Shapiro-Wilk devuelve $W = `r round(resultado_shapiro$statistic, 4)`$ con $p\text{-valor} = `r round(resultado_shapiro$p.value, 4)` > 0.05$. Al no rechazarse la normalidad de `diferencias`, queda validado el empleo de la prueba paramétrica *t* apareada.
+* **Significación del contraste (`resultado_contraste`):** El contraste unilateral a la derecha ($H_0: \mu_d \le 0$ frente a $H_1: \mu_d > 0$) proporciona un estadístico $t = `r round(resultado_contraste$statistic, 4)`$ con $`r resultado_contraste$parameter`$ grados de libertad y un **$p\text{-valor} = `r round(resultado_contraste$p.value, 4)`$**. Como $p\text{-valor} < \alpha$ ($`r round(resultado_contraste$p.value, 4)` < 0.05$), **se rechaza la hipótesis nula ($H_0$)** en favor de $H_1$.
+* **Estimación mínima de la ganancia:** El límite inferior del intervalo de confianza unilateral al $95\%$ se sitúa en $`r round(resultado_contraste$conf.int[1], 4)`\text{ ms}$, lo que garantiza con un $95\%$ de confianza que la reducción media real de latencia aportada por el *tuning* supera dicho umbral positivo.
+
+---
+
+# 3. Conclusiones
+
+A partir de los procedimientos inferenciales aplicados sobre la auditoría histórica de 1000 transacciones del clúster (`DB_Optimization_DS3.csv`) con un nivel de significación $\alpha = 0.05$, se extraen las siguientes conclusiones globales:
+
+1. **Mayor aprovechamiento de la memoria caché bajo carga crítica (Ejercicio 1):** Existen evidencias estadísticamente significativas ($t = `r round(t1$statistic, 4)`$, $p = `r signif(t1$p.value, 4)`$) de que el porcentaje de lecturas resueltas directamente en memoria RAM (`Cache_Hit`) difiere entre niveles de estrés y es superior cuando el clúster opera bajo carga **crítica** (media del $`r round(media_cache_crit, 2)`\%$) frente a carga **alta** (media del $`r round(media_cache_high, 2)`\%$), evidenciando una mayor reutilización de bloques en caché ante picos extremos de demanda.
+2. **Eficacia demostrada del *tuning* en escenarios críticos (Ejercicio 2):** El despliegue del plan de optimización (reestructuración de índices, reescritura de sentencias clave y ajuste del *buffer* de caché) reduce de forma estadísticamente significativa ($t = `r round(resultado_contraste$statistic, 4)`$, $p\text{-valor} = `r round(resultado_contraste$p.value, 4)`$) el tiempo de respuesta en transacciones críticas, logrando una disminución media de **`r round(media_dif, 4)` ms** (una mejora relativa del **`r round((media_dif / media_base) * 100, 1)`%** respecto al tiempo original `RT_Base` de `r round(media_base, 3)` ms).
+3. **Estabilidad y previsibilidad operativa del clúster:** Además de acelerar el tiempo medio de ejecución y su mediana, el *tuning* reduce casi a la mitad la variabilidad de los tiempos de respuesta (pasando de una desviación típica de `r round(desv_base, 4)` ms a `r round(desv_post, 4)` ms) y elimina los picos extremos de latencia, asegurando un comportamiento más predecible y robusto frente a cargas masivas *Batch* o tráfico transaccional intensivo *OLTP*.
+4. **Alcance y recomendaciones de seguimiento:** Dado que el análisis de impacto del *tuning* bajo carga crítica se basa en una submuestra de $n = `r n_crit`$ transacciones, se recomienda mantener la monitorización continua del clúster para ampliar el tamaño muestral y evaluar de forma segmentada si la magnitud de la mejora varía según el motor (`DB_Engine`), el tipo de consulta (`Query_Type`) o el nivel de aislamiento (`Isolation_Level`).
+
+
+**Trabajo de cada uno:** todos nos encargamos de realizar los ejercicios propuestos y el informe en conjunto.
